@@ -1,5 +1,5 @@
 /**
- * audio-loudness-lufs-core
+ * @apps66/audio-loudness-core
  * Zero-dependency pure ESM implementation of:
  * - ITU-R BS.1770-4 K-weighting filter (arbitrary sample rate via bilinear transform)
  * - Gated Integrated LUFS (-70 LKFS absolute, -10 LU relative, 400ms / 75% overlap)
@@ -256,7 +256,12 @@ export function measureChannelPeaks(samples, polyphase = DEFAULT_POLYPHASE) {
 
     for (let n = 0; n < len; n += 1) {
         const sAbs = Math.abs(samples[n]);
-        if (sAbs > samplePeakAbs) samplePeakAbs = sAbs;
+        if (!(sAbs <= samplePeakAbs)) {
+            if (!Number.isFinite(sAbs)) {
+                throw new RangeError('Audio input contains non-finite (NaN/Infinity) samples.');
+            }
+            samplePeakAbs = sAbs;
+        }
         if (sAbs > truePeakAbs) truePeakAbs = sAbs;
 
         let acc1 = 0.0;
@@ -466,7 +471,7 @@ export function evaluatePlatformCompliance({ integratedLufs, truePeakDbtp, sampl
         } else if (platform.mode === 'down_only') {
             if (deltaToTargetDb < -0.1) {
                 status = 'WARN';
-                verdict = `Turned down by ${deltaToTargetDb.toFixed(1)} dB on playback`;
+                verdict = `Turned down by ${Math.abs(deltaToTargetDb).toFixed(1)} dB on playback`;
             } else if (deltaToTargetDb > platform.toleranceLu) {
                 status = 'WARN';
                 verdict = `${deltaToTargetDb.toFixed(1)} dB quieter than -14 LUFS (down-only platform will not boost)`;
@@ -480,10 +485,10 @@ export function evaluatePlatformCompliance({ integratedLufs, truePeakDbtp, sampl
                 verdict = `Boosting ${estimatedGainDb >= 0 ? '+' : ''}${estimatedGainDb.toFixed(1)} dB risks True Peak ${projectedTp.toFixed(1)} dBTP`;
             } else if (hotSpotifyAdvice) {
                 status = 'WARN';
-                verdict = `Turned down ${deltaToTargetDb.toFixed(1)} dB; Spotify recommends <= -2.0 dBTP for hot masters`;
+                verdict = `Turned down by ${Math.abs(deltaToTargetDb).toFixed(1)} dB; Spotify recommends <= -2.0 dBTP for hot masters`;
             } else if (deltaToTargetDb < -platform.toleranceLu) {
                 status = 'WARN';
-                verdict = `Normalized down by ${deltaToTargetDb.toFixed(1)} dB`;
+                verdict = `Normalized down by ${Math.abs(deltaToTargetDb).toFixed(1)} dB`;
             } else if (deltaToTargetDb > platform.toleranceLu) {
                 status = 'WARN';
                 verdict = `Normalized up by +${deltaToTargetDb.toFixed(1)} dB`;
@@ -543,6 +548,7 @@ export function measureLoudness(channelsOrInput, options = {}) {
             samplePeakLinear: 0.0,
             truePeakDbtp: -Infinity,
             truePeakLinear: 0.0,
+            channelTruePeaksDbtp: channels.map(() => -Infinity),
             plr: 0.0,
             shortAudioFallback: false,
             timeline: [],
@@ -556,38 +562,69 @@ export function measureLoudness(channelsOrInput, options = {}) {
 
     let maxSamplePeakAbs = 0.0;
     let maxTruePeakAbs = 0.0;
-    const kWeightedChannels = new Array(channelCount);
-
-    for (let c = 0; c < channelCount; c += 1) {
-        const ch = channels[c];
-        const peaks = measureChannelPeaks(ch, DEFAULT_POLYPHASE);
-        if (peaks.samplePeakAbs > maxSamplePeakAbs) maxSamplePeakAbs = peaks.samplePeakAbs;
-        if (peaks.truePeakAbs > maxTruePeakAbs) maxTruePeakAbs = peaks.truePeakAbs;
-        kWeightedChannels[c] = applyKWeighting(ch, sampleRate, coeffs);
-    }
+    const channelTruePeaksDbtp = new Array(channelCount);
 
     const hopSamples = Math.max(1, Math.round(0.1 * sampleRate)); // 100ms hop
     const momentaryHops = 4; // 400ms (75% overlap)
     const shortTermHops = 30; // 3.0s (10 Hz update rate)
     const fullHops = Math.floor(numSamples / hopSamples);
+    const useBlocks = fullHops >= momentaryHops;
+    const hopWeightedEnergy = useBlocks ? new Float64Array(fullHops) : null;
+    let shortTotalEnergy = 0.0;
 
-    const hopWeightedEnergy = new Float64Array(fullHops);
-    for (let h = 0; h < fullHops; h += 1) {
-        const start = h * hopSamples;
-        const end = start + hopSamples;
-        let energySum = 0.0;
-        for (let c = 0; c < channelCount; c += 1) {
-            const w = weights[c];
-            if (w === 0.0) continue;
-            const kw = kWeightedChannels[c];
-            let chEnergy = 0.0;
-            for (let i = start; i < end; i += 1) {
-                const v = kw[i];
-                chEnergy += v * v;
+    const { b0: s1b0, b1: s1b1, b2: s1b2, a1: s1a1, a2: s1a2 } = coeffs.stage1;
+    const { b0: s2b0, b1: s2b1, b2: s2b2, a1: s2a1, a2: s2a2 } = coeffs.stage2;
+
+    for (let c = 0; c < channelCount; c += 1) {
+        const ch = channels[c];
+        const peaks = measureChannelPeaks(ch, DEFAULT_POLYPHASE);
+        channelTruePeaksDbtp[c] = linearToDbfs(peaks.truePeakAbs);
+        if (peaks.samplePeakAbs > maxSamplePeakAbs) maxSamplePeakAbs = peaks.samplePeakAbs;
+        if (peaks.truePeakAbs > maxTruePeakAbs) maxTruePeakAbs = peaks.truePeakAbs;
+
+        const w = weights[c];
+        if (w === 0.0) continue;
+
+        let s1z1 = 0.0;
+        let s1z2 = 0.0;
+        let s2z1 = 0.0;
+        let s2z2 = 0.0;
+
+        if (useBlocks) {
+            for (let h = 0; h < fullHops; h += 1) {
+                const start = h * hopSamples;
+                const end = start + hopSamples;
+                let chEnergy = 0.0;
+                for (let i = start; i < end; i += 1) {
+                    const x = ch[i];
+                    const y1 = s1b0 * x + s1z1;
+                    s1z1 = s1b1 * x - s1a1 * y1 + s1z2;
+                    s1z2 = s1b2 * x - s1a2 * y1;
+
+                    const y2 = s2b0 * y1 + s2z1;
+                    s2z1 = s2b1 * y1 - s2a1 * y2 + s2z2;
+                    s2z2 = s2b2 * y1 - s2a2 * y2;
+
+                    chEnergy += y2 * y2;
+                }
+                hopWeightedEnergy[h] += w * chEnergy;
             }
-            energySum += w * chEnergy;
+        } else {
+            let chEnergy = 0.0;
+            for (let i = 0; i < numSamples; i += 1) {
+                const x = ch[i];
+                const y1 = s1b0 * x + s1z1;
+                s1z1 = s1b1 * x - s1a1 * y1 + s1z2;
+                s1z2 = s1b2 * x - s1a2 * y1;
+
+                const y2 = s2b0 * y1 + s2z1;
+                s2z1 = s2b1 * y1 - s2a1 * y2 + s2z2;
+                s2z2 = s2b2 * y1 - s2a2 * y2;
+
+                chEnergy += y2 * y2;
+            }
+            shortTotalEnergy += w * chEnergy;
         }
-        hopWeightedEnergy[h] = energySum;
     }
 
     let integratedLufs = -Infinity;
@@ -597,7 +634,7 @@ export function measureLoudness(channelsOrInput, options = {}) {
     let shortAudioFallback = false;
     const timeline = [];
 
-    if (fullHops >= momentaryHops) {
+    if (useBlocks) {
         const momentaryWinSamples = momentaryHops * hopSamples;
         const mBlockCount = fullHops - momentaryHops + 1;
         const momentaryPowers = new Float64Array(mBlockCount);
@@ -663,19 +700,7 @@ export function measureLoudness(channelsOrInput, options = {}) {
     } else {
         // Ultra-short game SFX (< 400ms): evaluate full sample range against -70 LKFS gate
         shortAudioFallback = true;
-        let energySum = 0.0;
-        for (let c = 0; c < channelCount; c += 1) {
-            const w = weights[c];
-            if (w === 0.0) continue;
-            const kw = kWeightedChannels[c];
-            let chEnergy = 0.0;
-            for (let i = 0; i < numSamples; i += 1) {
-                const v = kw[i];
-                chEnergy += v * v;
-            }
-            energySum += w * chEnergy;
-        }
-        const meanPower = energySum / numSamples;
+        const meanPower = shortTotalEnergy / numSamples;
         const lufs = powerToLufs(meanPower);
         if (lufs > -70.0) {
             integratedLufs = lufs;
@@ -711,6 +736,7 @@ export function measureLoudness(channelsOrInput, options = {}) {
         samplePeakLinear: maxSamplePeakAbs,
         truePeakDbtp,
         truePeakLinear: maxTruePeakAbs,
+        channelTruePeaksDbtp,
         plr,
         shortAudioFallback,
         timeline,
@@ -823,6 +849,7 @@ export function encodeWav(channels, sampleRate, options = {}) {
     view.setUint32(36, 0x64617461, false); // "data"
     view.setUint32(40, dataByteLength, true);
 
+    const outBytes = new Uint8Array(buffer);
     let offset = 44;
     if (format === 'float32') {
         for (let i = 0; i < numSamples; i += 1) {
@@ -834,15 +861,19 @@ export function encodeWav(channels, sampleRate, options = {}) {
     } else {
         for (let i = 0; i < numSamples; i += 1) {
             for (let c = 0; c < channelCount; c += 1) {
-                const s = Math.max(-1.0, Math.min(1.0, channels[c][i]));
-                const int16 = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
-                view.setInt16(offset, Math.max(-32768, Math.min(32767, int16)), true);
+                const raw = channels[c][i];
+                const s = raw > 1.0 ? 1.0 : (raw < -1.0 ? -1.0 : raw);
+                let int16 = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+                if (int16 > 32767) int16 = 32767;
+                else if (int16 < -32768) int16 = -32768;
+                outBytes[offset] = int16 & 0xff;
+                outBytes[offset + 1] = (int16 >> 8) & 0xff;
                 offset += 2;
             }
         }
     }
 
-    return new Uint8Array(buffer);
+    return outBytes;
 }
 
 /**
@@ -873,10 +904,31 @@ export function decodeWav(bytes) {
         const bodyOffset = offset + 8;
 
         if (chunkId === 0x666d7420) { // "fmt "
+            if (chunkSize < 16 || bodyOffset + chunkSize > bytes.byteLength) {
+                throw new Error('Invalid or truncated fmt chunk in WAV.');
+            }
             audioFormat = view.getUint16(bodyOffset, true);
             channelCount = view.getUint16(bodyOffset + 2, true);
             sampleRate = view.getUint32(bodyOffset + 4, true);
             bitsPerSample = view.getUint16(bodyOffset + 14, true);
+            if (audioFormat === 0xfffe) {
+                if (chunkSize < 40) {
+                    throw new Error('Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk.');
+                }
+                const subFormatData1 = view.getUint32(bodyOffset + 24, true);
+                const guidTailMatch = (
+                    view.getUint16(bodyOffset + 28, true) === 0x0000
+                    && view.getUint16(bodyOffset + 30, true) === 0x0010
+                    && bytes[bodyOffset + 32] === 0x80 && bytes[bodyOffset + 33] === 0x00
+                    && bytes[bodyOffset + 34] === 0x00 && bytes[bodyOffset + 35] === 0xaa
+                    && bytes[bodyOffset + 36] === 0x00 && bytes[bodyOffset + 37] === 0x38
+                    && bytes[bodyOffset + 38] === 0x9b && bytes[bodyOffset + 39] === 0x71
+                );
+                if (!guidTailMatch || (subFormatData1 !== 1 && subFormatData1 !== 3)) {
+                    throw new Error(`Unsupported WAVE_FORMAT_EXTENSIBLE SubFormat=0x${subFormatData1.toString(16)}`);
+                }
+                audioFormat = subFormatData1;
+            }
         } else if (chunkId === 0x64617461) { // "data"
             dataOffset = bodyOffset;
             dataSize = Math.min(chunkSize, bytes.byteLength - bodyOffset);
@@ -889,6 +941,9 @@ export function decodeWav(bytes) {
     if (dataOffset < 0 || channelCount < 1 || sampleRate <= 0) {
         throw new Error('Missing fmt or data chunk in WAV.');
     }
+    if (bitsPerSample <= 0 || bitsPerSample % 8 !== 0) {
+        throw new Error(`Invalid bitsPerSample=${bitsPerSample} in WAV.`);
+    }
 
     const bytesPerSample = bitsPerSample / 8;
     const frameCount = Math.floor(dataSize / (channelCount * bytesPerSample));
@@ -898,7 +953,11 @@ export function decodeWav(bytes) {
     for (let i = 0; i < frameCount; i += 1) {
         for (let c = 0; c < channelCount; c += 1) {
             if (audioFormat === 3 && bitsPerSample === 32) {
-                channels[c][i] = view.getFloat32(pos, true);
+                const sample = view.getFloat32(pos, true);
+                if (!Number.isFinite(sample)) {
+                    throw new RangeError('WAV contains non-finite (NaN/Infinity) float32 samples.');
+                }
+                channels[c][i] = sample;
             } else if (audioFormat === 1 && bitsPerSample === 16) {
                 channels[c][i] = view.getInt16(pos, true) / 32768;
             } else if (audioFormat === 1 && bitsPerSample === 24) {
@@ -936,14 +995,17 @@ function fmtMetric(val, unit = '') {
     return `${val.toFixed(2)}${unit ? ` ${unit}` : ''}`;
 }
 
-function normalizeAuditList(results) {
-    return Array.isArray(results) ? results : [results];
-}
-
 function escapeMarkdownCell(value) {
     return String(value ?? '')
         .replace(/[\r\n]+/g, ' ')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
         .replace(/([\\|`[\]!])/g, '\\$1');
+}
+
+function normalizeAuditList(results) {
+    return Array.isArray(results) ? results : [results];
 }
 
 /**
@@ -966,27 +1028,16 @@ export function auditToMarkdown(results) {
         const yt = byId.get('youtube');
         const ga = byId.get('game_audio');
         const safeName = escapeMarkdownCell(item.filename || 'audio');
-        const safeSampleRate = escapeMarkdownCell(`${item.sampleRate} Hz`);
-        const safeChannels = escapeMarkdownCell(item.channelCount);
-        const safeIntegrated = escapeMarkdownCell(fmtMetric(item.integratedLufs, 'LUFS'));
-        const safeShortTerm = escapeMarkdownCell(fmtMetric(item.shortTermMaxLufs, 'LUFS'));
-        const safeMomentary = escapeMarkdownCell(fmtMetric(item.momentaryMaxLufs, 'LUFS'));
-        const safeLra = escapeMarkdownCell(fmtMetric(item.lra, 'LU'));
-        const safeTruePeak = escapeMarkdownCell(fmtMetric(item.truePeakDbtp, 'dBTP'));
-        const safeSp = escapeMarkdownCell(
-            sp && Number.isFinite(sp.estimatedNormalizationGainDb)
-                ? `${sp.status} (${sp.estimatedNormalizationGainDb >= 0 ? '+' : ''}${sp.estimatedNormalizationGainDb.toFixed(1)} dB)`
-                : (sp ? sp.status : '-')
-        );
-        const safeYt = escapeMarkdownCell(
-            yt && Number.isFinite(yt.estimatedNormalizationGainDb)
-                ? `${yt.status} (${yt.estimatedNormalizationGainDb >= 0 ? '+' : ''}${yt.estimatedNormalizationGainDb.toFixed(1)} dB)`
-                : (yt ? yt.status : '-')
-        );
-        const safeGa = escapeMarkdownCell(ga ? ga.status : '-');
+        const spCell = sp
+            ? escapeMarkdownCell(`${sp.status} (${sp.estimatedNormalizationGainDb >= 0 ? '+' : ''}${sp.estimatedNormalizationGainDb.toFixed(1)} dB)`)
+            : '-';
+        const ytCell = yt
+            ? escapeMarkdownCell(`${yt.status} (${yt.estimatedNormalizationGainDb >= 0 ? '+' : ''}${yt.estimatedNormalizationGainDb.toFixed(1)} dB)`)
+            : '-';
+        const gaCell = ga ? escapeMarkdownCell(ga.status) : '-';
 
         lines.push(
-            `| ${safeName} | ${safeSampleRate} | ${safeChannels} | ${safeIntegrated} | ${safeShortTerm} | ${safeMomentary} | ${safeLra} | ${safeTruePeak} | ${safeSp} | ${safeYt} | ${safeGa} |`
+            `| ${safeName} | ${item.sampleRate} Hz | ${item.channelCount} | ${fmtMetric(item.integratedLufs, 'LUFS')} | ${fmtMetric(item.shortTermMaxLufs, 'LUFS')} | ${fmtMetric(item.momentaryMaxLufs, 'LUFS')} | ${fmtMetric(item.lra, 'LU')} | ${fmtMetric(item.truePeakDbtp, 'dBTP')} | ${spCell} | ${ytCell} | ${gaCell} |`
         );
     }
 

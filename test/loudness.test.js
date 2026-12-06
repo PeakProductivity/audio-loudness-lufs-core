@@ -261,6 +261,147 @@ test('auditToMarkdown escapes pipe, newline, bracket, bang, backslash, and backt
     );
 });
 
+test('decodeWav decodes 24-bit WAVE_FORMAT_EXTENSIBLE (0xFFFE) PCM WAV and rejects unsupported SubFormat', () => {
+    const fsRate = 48000;
+    const channelCount = 2;
+    const bitsPerSample = 24;
+    const bytesPerSample = 3;
+    const tone = makeSine(1000, fsRate, 0.5, Math.pow(10, -14.0 / 20));
+    const frameCount = tone.length;
+    const dataSize = frameCount * channelCount * bytesPerSample;
+    const fmtSize = 40;
+    const buf = new ArrayBuffer(12 + (8 + fmtSize) + (8 + dataSize));
+    const view = new DataView(buf);
+    const bytes = new Uint8Array(buf);
+
+    // RIFF/WAVE header
+    view.setUint32(0, 0x52494646, false);
+    view.setUint32(4, buf.byteLength - 8, true);
+    view.setUint32(8, 0x57415645, false);
+
+    // fmt chunk (40 bytes, WAVE_FORMAT_EXTENSIBLE = 0xFFFE)
+    view.setUint32(12, 0x666d7420, false);
+    view.setUint32(16, fmtSize, true);
+    view.setUint16(20, 0xfffe, true);
+    view.setUint16(22, channelCount, true);
+    view.setUint32(24, fsRate, true);
+    view.setUint32(28, fsRate * channelCount * bytesPerSample, true);
+    view.setUint16(32, channelCount * bytesPerSample, true);
+    view.setUint16(34, bitsPerSample, true);
+    view.setUint16(36, 22, true); // cbSize
+    view.setUint16(38, 24, true); // wValidBitsPerSample
+    view.setUint32(40, 0x3, true); // dwChannelMask (FL | FR)
+    // KSDATAFORMAT_SUBTYPE_PCM: 00000001-0000-0010-8000-00aa00389b71
+    view.setUint32(44, 1, true);
+    view.setUint16(48, 0x0000, true);
+    view.setUint16(50, 0x0010, true);
+    bytes.set([0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71], 52);
+
+    // data chunk
+    view.setUint32(60, 0x64617461, false);
+    view.setUint32(64, dataSize, true);
+    let pos = 68;
+    for (let i = 0; i < frameCount; i += 1) {
+        for (let c = 0; c < channelCount; c += 1) {
+            const s = c === 0 ? tone[i] : -tone[i];
+            let q = Math.round(s * 8388607);
+            if (q > 8388607) q = 8388607;
+            if (q < -8388608) q = -8388608;
+            bytes[pos] = q & 0xff;
+            bytes[pos + 1] = (q >> 8) & 0xff;
+            bytes[pos + 2] = (q >> 16) & 0xff;
+            pos += 3;
+        }
+    }
+
+    const decoded = decodeWav(bytes);
+    assert.equal(decoded.audioFormat, 1);
+    assert.equal(decoded.bitsPerSample, 24);
+    assert.equal(decoded.channelCount, 2);
+    assert.equal(decoded.sampleRate, fsRate);
+    assert.equal(decoded.channels[0].length, frameCount);
+
+    // Verify signed 24-bit reconstruction (positive and inverted polarity channel)
+    let maxErr = 0;
+    for (let i = 0; i < 200; i += 1) {
+        maxErr = Math.max(maxErr, Math.abs(decoded.channels[0][i] - tone[i]));
+        maxErr = Math.max(maxErr, Math.abs(decoded.channels[1][i] + tone[i]));
+    }
+    assert.ok(maxErr < 1e-6, `Expected <1e-6 24-bit decode error, got ${maxErr}`);
+
+    const res = measureLoudness(decoded.channels, { sampleRate: decoded.sampleRate, filename: 'ext_24bit.wav' });
+    assert.ok(Math.abs(res.integratedLufs - (-14.0)) <= 0.2);
+
+    // Unsupported extensible SubFormat must throw
+    const badBytes = new Uint8Array(bytes);
+    new DataView(badBytes.buffer).setUint32(44, 0x9999, true);
+    assert.throws(() => decodeWav(badBytes), /Unsupported WAVE_FORMAT_EXTENSIBLE/);
+});
+
+test('measureLoudness and decodeWav reject NaN and Infinity samples', () => {
+    assert.throws(
+        () => measureLoudness([new Float32Array([0, Number.NaN, 0])], { sampleRate: 48000 }),
+        RangeError
+    );
+    assert.throws(
+        () => measureLoudness([new Float32Array([0, Number.POSITIVE_INFINITY, 0])], { sampleRate: 48000 }),
+        RangeError
+    );
+    assert.throws(
+        () => measureLoudness([new Float32Array([0, Number.NEGATIVE_INFINITY, 0])], { sampleRate: 48000 }),
+        RangeError
+    );
+
+    const wavWithNan = encodeWav([new Float32Array([0.1, 0.2, 0.3, 0.4])], 48000, { format: 'float32' });
+    const dvNan = new DataView(wavWithNan.buffer, wavWithNan.byteOffset, wavWithNan.byteLength);
+    dvNan.setFloat32(48, Number.NaN, true);
+    assert.throws(() => decodeWav(wavWithNan), /non-finite/i);
+
+    const wavWithInf = encodeWav([new Float32Array([0.1, 0.2, 0.3, 0.4])], 48000, { format: 'float32' });
+    const dvInf = new DataView(wavWithInf.buffer, wavWithInf.byteOffset, wavWithInf.byteLength);
+    dvInf.setFloat32(48, Number.POSITIVE_INFINITY, true);
+    assert.throws(() => decodeWav(wavWithInf), /non-finite/i);
+});
+
+test('auditToMarkdown escapes HTML tags such as <img onerror=...> and &', () => {
+    const fsRate = 48000;
+    const ch = makeSine(1000, fsRate, 1.0, Math.pow(10, -14.0 / 20));
+    const xssAudit = measureLoudness([ch, ch], {
+        sampleRate: fsRate,
+        filename: '<img src=x onerror=alert(1)> & track.wav',
+    });
+
+    const md = auditToMarkdown([xssAudit]);
+    assert.ok(!md.includes('<img'), 'Raw <img tag must not appear in Markdown output');
+    assert.ok(md.includes('&lt;img src=x onerror=alert(1)&gt; &amp; track.wav'));
+});
+
+test('evaluatePlatformCompliance uses non-double-negative "Turned down by 3.0 dB" wording', async () => {
+    const { evaluatePlatformCompliance } = await import('../src/index.js');
+
+    const hotAdvice = evaluatePlatformCompliance({
+        integratedLufs: -11.0,
+        truePeakDbtp: -1.5,
+        samplePeakDbfs: -1.6,
+    });
+    const byIdHot = new Map(hotAdvice.map((p) => [p.platformId, p]));
+    assert.equal(byIdHot.get('youtube').verdict, 'Turned down by 3.0 dB on playback');
+    assert.equal(
+        byIdHot.get('spotify').verdict,
+        'Turned down by 3.0 dB; Spotify recommends <= -2.0 dBTP for hot masters'
+    );
+
+    const cleanHot = evaluatePlatformCompliance({
+        integratedLufs: -11.0,
+        truePeakDbtp: -2.5,
+        samplePeakDbfs: -2.6,
+    });
+    const byIdClean = new Map(cleanHot.map((p) => [p.platformId, p]));
+    assert.equal(byIdClean.get('youtube').verdict, 'Turned down by 3.0 dB on playback');
+    assert.equal(byIdClean.get('spotify').verdict, 'Normalized down by 3.0 dB');
+    assert.equal(byIdClean.get('apple_music').verdict, 'Normalized down by 5.0 dB');
+});
+
 test('CLI smoke test supports measure (--json|--md|--csv) and normalize (--target --tp --float32)', () => {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
     const cliPath = path.resolve(__dirname, '../bin/cli.mjs');
