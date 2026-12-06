@@ -1,0 +1,37 @@
+{
+  "name": "audio-loudness-lufs-core",
+  "version": "1.0.0",
+  "description": "Zero-dependency ESM & CLI ITU-R BS.1770-4 LUFS, EBU R128 LRA, and 4x oversampled True-Peak (dBTP) loudness meter and WAV normalizer.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "audio-loudness-lufs": "./bin/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "lufs",
+    "lkfs",
+    "itu-r-bs-1770-4",
+    "ebu-r128",
+    "ebu-tech-3342",
+    "true-peak",
+    "dbtp",
+    "audio-loudness",
+    "game-audio",
+    "wav-normalizer"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PeakProductivity/audio-loudness-lufs-core.git"
+  },
+  "homepage": "https://apps66.com/audio-loudness-meter"
+}
